@@ -192,6 +192,32 @@ def _strip_yaml_comment(line: str) -> str:
     return line
 
 
+def _split_flow_items(raw: str) -> list[str]:
+    parts: list[str] = []
+    current: list[str] = []
+    in_single = False
+    in_double = False
+    depth = 0
+    for ch in raw:
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif not in_single and not in_double:
+            if ch in ("[", "{"):
+                depth += 1
+            elif ch in ("]", "}"):
+                depth -= 1
+            elif ch == "," and depth == 0:
+                parts.append("".join(current).strip())
+                current = []
+                continue
+        current.append(ch)
+    if current:
+        parts.append("".join(current).strip())
+    return [part for part in parts if part]
+
+
 def _parse_yaml_scalar(raw: str) -> Any:
     val = raw.strip()
     if not val:
@@ -209,7 +235,19 @@ def _parse_yaml_scalar(raw: str) -> Any:
         inner = val[1:-1].strip()
         if not inner:
             return []
-        return [_parse_yaml_scalar(part) for part in inner.split(",")]
+        return [_parse_yaml_scalar(part) for part in _split_flow_items(inner)]
+    if val.startswith("{") and val.endswith("}"):
+        inner = val[1:-1].strip()
+        if not inner:
+            return {}
+        mapping: dict[str, Any] = {}
+        for part in _split_flow_items(inner):
+            if ":" not in part:
+                continue
+            k, v = part.split(":", 1)
+            key = k.strip().strip('"').strip("'")
+            mapping[key] = _parse_yaml_scalar(v)
+        return mapping
     try:
         return int(val)
     except ValueError:
@@ -224,11 +262,47 @@ def _parse_yaml_scalar(raw: str) -> Any:
 def parse_simple_yaml(text: str) -> dict[str, Any]:
     """Zero-dependency safe YAML subset parser for service topologies and Docker Compose."""
     raw_lines = []
-    for line in text.splitlines():
+    original_lines = text.splitlines()
+    idx = 0
+    while idx < len(original_lines):
+        line = original_lines[idx]
         cleaned = _strip_yaml_comment(line).rstrip()
-        if cleaned.strip():
-            indent = len(cleaned) - len(cleaned.lstrip(" "))
-            raw_lines.append((indent, cleaned.strip()))
+        if not cleaned.strip():
+            idx += 1
+            continue
+        indent = len(cleaned) - len(cleaned.lstrip(" "))
+        stripped = cleaned.lstrip(" ")
+        content = stripped.strip()
+        scalar_skip_indent: int | None = None
+
+        if stripped.startswith("- "):
+            rest = stripped[2:].strip()
+            if rest.startswith(("|", ">")):
+                content = "- \"\""
+                scalar_skip_indent = indent
+            elif ":" in rest:
+                k, v = rest.split(":", 1)
+                if v.strip().startswith(("|", ">")):
+                    content = f"- {k.strip()}: \"\""
+                    scalar_skip_indent = indent + 2
+        elif ":" in stripped:
+            k, v = stripped.split(":", 1)
+            if v.strip().startswith(("|", ">")):
+                content = f"{k.strip()}: \"\""
+                scalar_skip_indent = indent
+
+        raw_lines.append((indent, content))
+        idx += 1
+        if scalar_skip_indent is not None:
+            while idx < len(original_lines):
+                next_line = original_lines[idx]
+                if not next_line.strip():
+                    idx += 1
+                    continue
+                next_indent = len(next_line) - len(next_line.lstrip(" "))
+                if next_indent <= scalar_skip_indent:
+                    break
+                idx += 1
 
     if not raw_lines:
         return {}
@@ -244,14 +318,40 @@ def parse_simple_yaml(text: str) -> dict[str, Any]:
                 if cur_indent < min_indent or not cur_content.startswith("- "):
                     break
                 rest = cur_content[2:].strip()
-                if ":" in rest and not rest.startswith(('"', "'")):
+                colon_idx = rest.find(":")
+                is_mapping_entry = (
+                    colon_idx != -1
+                    and (colon_idx == len(rest) - 1 or rest[colon_idx + 1].isspace())
+                    and not rest.startswith(('"', "'"))
+                )
+                if is_mapping_entry:
                     k, v = rest.split(":", 1)
-                    obj: dict[str, Any] = {k.strip(): _parse_yaml_scalar(v) if v.strip() else {}}
+                    key = k.strip().strip('"').strip("'")
+                    obj: dict[str, Any] = {}
+                    key_indent = cur_indent + 2
                     idx += 1
-                    if idx < len(raw_lines) and raw_lines[idx][0] > cur_indent:
-                        sub, idx = parse_block(idx, raw_lines[idx][0])
-                        if isinstance(sub, dict):
-                            obj.update(sub)
+                    if v.strip():
+                        obj[key] = _parse_yaml_scalar(v)
+                        if idx < len(raw_lines) and raw_lines[idx][0] > cur_indent:
+                            sub, idx = parse_block(idx, raw_lines[idx][0])
+                            if isinstance(sub, dict):
+                                obj.update(sub)
+                    elif idx < len(raw_lines) and raw_lines[idx][0] > cur_indent:
+                        next_indent = raw_lines[idx][0]
+                        if next_indent > key_indent:
+                            obj[key], idx = parse_block(idx, next_indent)
+                            if idx < len(raw_lines) and raw_lines[idx][0] > cur_indent:
+                                sub, idx = parse_block(idx, raw_lines[idx][0])
+                                if isinstance(sub, dict):
+                                    obj.update(sub)
+                        else:
+                            sub, idx = parse_block(idx, next_indent)
+                            if isinstance(sub, dict):
+                                obj.update(sub)
+                            if key not in obj:
+                                obj[key] = {}
+                    else:
+                        obj[key] = {}
                     items.append(obj)
                 elif rest:
                     items.append(_parse_yaml_scalar(rest))
@@ -436,11 +536,464 @@ def _build_graph_from_dict(data: dict[str, Any], source_name: str = "inline") ->
     return graph
 
 
+_K8S_WORKLOAD_KINDS = ("Deployment", "StatefulSet")
+_K8S_SUPPORTED_KINDS = (*_K8S_WORKLOAD_KINDS, "Service")
+_K8S_ZONE_SELECTOR_KEYS = {
+    "zone",
+    "kubernetes.io/zone",
+    "topology.kubernetes.io/zone",
+    "failure-domain.beta.kubernetes.io/zone",
+    "failure-domain.kubernetes.io/zone",
+}
+
+
+def _split_yaml_documents(text: str) -> list[str]:
+    """Split a multi-document YAML stream on top-level document markers."""
+    documents: list[str] = []
+    current: list[str] = []
+    block_scalar_indent: int | None = None
+    for line in text.splitlines():
+        indent = len(line) - len(line.lstrip(" "))
+        if block_scalar_indent is not None:
+            if not line.strip() or indent >= block_scalar_indent:
+                current.append(line)
+                continue
+            block_scalar_indent = None
+
+        marker = _strip_yaml_comment(line).strip()
+        if marker == "---" or marker.startswith("--- "):
+            if any(part.strip() for part in current):
+                documents.append("\n".join(current).strip("\n"))
+            current = []
+            if marker.startswith("--- "):
+                remainder = marker[3:].strip()
+                if remainder:
+                    current.append(remainder)
+            continue
+        if marker == "...":
+            if any(part.strip() for part in current):
+                documents.append("\n".join(current).strip("\n"))
+            current = []
+            continue
+
+        current.append(line)
+        stripped = _strip_yaml_comment(line).rstrip()
+        if not stripped.strip():
+            continue
+        content = stripped.lstrip(" ")
+        if content.startswith("- "):
+            candidate = content[2:].strip()
+        elif ":" in content:
+            candidate = content.split(":", 1)[1].strip()
+        else:
+            candidate = ""
+        if candidate.startswith(("|", ">")):
+            block_scalar_indent = indent + 1
+    if any(part.strip() for part in current):
+        documents.append("\n".join(current).strip("\n"))
+    return documents
+
+
+def _document_kind(document: str) -> str | None:
+    for line in document.splitlines():
+        if not line.startswith("kind:"):
+            continue
+        value = _strip_yaml_comment(line.split(":", 1)[1]).strip()
+        return value.strip('"').strip("'")
+    return None
+
+
+def _is_kubernetes_manifest(text: str) -> bool:
+    return any(_document_kind(doc) in _K8S_SUPPORTED_KINDS for doc in _split_yaml_documents(text))
+
+
+def _k8s_metadata(doc: dict[str, Any]) -> dict[str, Any]:
+    metadata = doc.get("metadata") or {}
+    return metadata if isinstance(metadata, dict) else {}
+
+
+def _k8s_name(doc: dict[str, Any], kind: str) -> str:
+    name = str(_k8s_metadata(doc).get("name") or "").strip()
+    if not name:
+        raise ValueError(f"Kubernetes {kind} document missing metadata.name.")
+    return name
+
+
+def _k8s_namespace(doc: dict[str, Any]) -> str:
+    return str(_k8s_metadata(doc).get("namespace") or "default").strip() or "default"
+
+
+def _k8s_labels(doc: dict[str, Any]) -> dict[str, str]:
+    labels = _k8s_metadata(doc).get("labels") or {}
+    if not isinstance(labels, dict):
+        return {}
+    return {str(key): str(value) for key, value in labels.items() if value is not None}
+
+
+def _k8s_spec(doc: dict[str, Any]) -> dict[str, Any]:
+    spec = doc.get("spec") or {}
+    return spec if isinstance(spec, dict) else {}
+
+
+def _k8s_pod_template(spec: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    template = spec.get("template") or {}
+    if not isinstance(template, dict):
+        return {}, {}
+    template_meta = template.get("metadata") or {}
+    pod_spec = template.get("spec") or {}
+    return (
+        template_meta if isinstance(template_meta, dict) else {},
+        pod_spec if isinstance(pod_spec, dict) else {},
+    )
+
+
+def _k8s_append_unique(items: list[str], value: str) -> None:
+    if value and value not in items:
+        items.append(value)
+
+
+def _k8s_unique_node_id(graph: TopologyGraph, base: str, kind: str) -> str:
+    if base not in graph.nodes:
+        return base
+    prefixed = f"{kind.lower()}/{base}"
+    if prefixed not in graph.nodes:
+        return prefixed
+    idx = 2
+    while f"{prefixed}-{idx}" in graph.nodes:
+        idx += 1
+    return f"{prefixed}-{idx}"
+
+
+def _k8s_register_substrate(
+    graph: TopologyGraph,
+    sub_id: str,
+    kind: str,
+    description: str,
+    member_ids: list[str],
+    *,
+    attach_ids: list[str] | None = None,
+) -> None:
+    edge = graph.substrates.setdefault(
+        sub_id,
+        SubstrateEdge(id=sub_id, kind=kind, description=description),
+    )
+    if not edge.description:
+        edge.description = description
+    for member_id in member_ids:
+        if member_id in graph.nodes:
+            _k8s_append_unique(graph.nodes[member_id].substrates, sub_id)
+        _k8s_append_unique(edge.members, member_id)
+    for attach_id in attach_ids or []:
+        if attach_id in graph.nodes:
+            _k8s_append_unique(graph.nodes[attach_id].substrates, sub_id)
+
+
+def _k8s_iter_containers(pod_spec: dict[str, Any]) -> list[dict[str, Any]]:
+    containers: list[dict[str, Any]] = []
+    for section in ("containers", "initContainers", "ephemeralContainers"):
+        raw = pod_spec.get(section) or []
+        if not isinstance(raw, list):
+            continue
+        containers.extend(item for item in raw if isinstance(item, dict))
+    return containers
+
+
+def _k8s_ref_name(mapping: Any, name_key: str = "name") -> str | None:
+    if not isinstance(mapping, dict):
+        return None
+    value = mapping.get(name_key)
+    if value is None or str(value).strip() == "":
+        return None
+    return str(value).strip()
+
+
+def _k8s_pod_substrates(pod_spec: dict[str, Any]) -> list[tuple[str, str, str]]:
+    refs: list[tuple[str, str, str]] = []
+    seen: set[str] = set()
+
+    def add(sub_id: str, kind: str, description: str) -> None:
+        if sub_id in seen:
+            return
+        seen.add(sub_id)
+        refs.append((sub_id, kind, description))
+
+    def add_named(kind: str, prefix: str, name: str | None, description: str) -> None:
+        if name:
+            add(f"{prefix}:{name}", kind, description)
+
+    volumes = pod_spec.get("volumes") or []
+    if isinstance(volumes, list):
+        for volume in volumes:
+            if not isinstance(volume, dict):
+                continue
+            add_named("configmap", "configmap", _k8s_ref_name(volume.get("configMap")), "Shared Kubernetes ConfigMap")
+            secret = volume.get("secret")
+            secret_name = _k8s_ref_name(secret, "secretName") or _k8s_ref_name(secret, "name")
+            add_named("secret", "secret", secret_name, "Shared Kubernetes Secret")
+            add_named(
+                "pvc",
+                "pvc",
+                _k8s_ref_name(volume.get("persistentVolumeClaim"), "claimName"),
+                "Shared Kubernetes PersistentVolumeClaim",
+            )
+            projected = volume.get("projected") or {}
+            if isinstance(projected, dict):
+                sources = projected.get("sources") or []
+                if isinstance(sources, list):
+                    for source in sources:
+                        if not isinstance(source, dict):
+                            continue
+                        add_named("configmap", "configmap", _k8s_ref_name(source.get("configMap")), "Shared Kubernetes ConfigMap")
+                        add_named("secret", "secret", _k8s_ref_name(source.get("secret")), "Shared Kubernetes Secret")
+                        add_named("pvc", "pvc", _k8s_ref_name(source.get("persistentVolumeClaim"), "claimName"), "Shared Kubernetes PersistentVolumeClaim")
+
+    for container in _k8s_iter_containers(pod_spec):
+        env_from = container.get("envFrom") or []
+        if isinstance(env_from, list):
+            for source in env_from:
+                if not isinstance(source, dict):
+                    continue
+                add_named("configmap", "configmap", _k8s_ref_name(source.get("configMapRef")), "Shared Kubernetes ConfigMap")
+                add_named("secret", "secret", _k8s_ref_name(source.get("secretRef")), "Shared Kubernetes Secret")
+        env = container.get("env") or []
+        if isinstance(env, list):
+            for var in env:
+                if not isinstance(var, dict):
+                    continue
+                value_from = var.get("valueFrom") or {}
+                if not isinstance(value_from, dict):
+                    continue
+                add_named("configmap", "configmap", _k8s_ref_name(value_from.get("configMapKeyRef")), "Shared Kubernetes ConfigMap key")
+                add_named("secret", "secret", _k8s_ref_name(value_from.get("secretKeyRef")), "Shared Kubernetes Secret key")
+
+    image_pull_secrets = pod_spec.get("imagePullSecrets") or []
+    if isinstance(image_pull_secrets, list):
+        for secret_ref in image_pull_secrets:
+            add_named("secret", "secret", _k8s_ref_name(secret_ref), "Shared Kubernetes image pull Secret")
+
+    node_selector = pod_spec.get("nodeSelector") or {}
+    if isinstance(node_selector, dict):
+        for key, value in node_selector.items():
+            if value is None or str(value).strip() == "":
+                continue
+            selector_key = str(key)
+            selector_value = str(value).strip()
+            if selector_key in _K8S_ZONE_SELECTOR_KEYS:
+                add(f"region:{selector_value}", "region", f"Shared Kubernetes zone constraint {selector_key}={selector_value}")
+            else:
+                add(
+                    f"node-selector:{selector_key}={selector_value}",
+                    "node-selector",
+                    f"Shared Kubernetes nodeSelector constraint {selector_key}={selector_value}",
+                )
+
+    return refs
+
+
+def _k8s_replica_count(spec: dict[str, Any]) -> int:
+    raw = spec.get("replicas", 1)
+    if raw is None or raw == "":
+        return 1
+    try:
+        return max(1, int(raw))
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Kubernetes replicas must be an integer, got {raw!r}.") from exc
+
+
+def _k8s_quorum_k(replicas: int) -> int:
+    return max(1, (replicas // 2) + 1)
+
+
+def _k8s_volume_claim_templates(spec: dict[str, Any]) -> list[dict[str, Any]]:
+    raw = spec.get("volumeClaimTemplates") or []
+    if not isinstance(raw, list):
+        return []
+    return [item for item in raw if isinstance(item, dict)]
+
+
+def _k8s_labels_match(selector: Any, labels: dict[str, str]) -> bool:
+    if not isinstance(selector, dict) or not selector:
+        return False
+    for key, value in selector.items():
+        if value is None or labels.get(str(key)) != str(value):
+            return False
+    return True
+
+
+def parse_kubernetes_manifests(text: str, source_name: str = "inline") -> TopologyGraph:
+    """Read-only import of multi-document Kubernetes Deployment, StatefulSet, and Service YAML."""
+    stripped = text.strip()
+    if not stripped:
+        raise ValueError("Kubernetes manifest input is empty.")
+
+    k8s_docs: list[tuple[str, dict[str, Any]]] = []
+    for raw_doc in _split_yaml_documents(stripped):
+        kind = _document_kind(raw_doc)
+        if kind not in _K8S_SUPPORTED_KINDS:
+            continue
+        parsed = parse_simple_yaml(raw_doc)
+        if not isinstance(parsed, dict):
+            raise ValueError(f"Kubernetes {kind} document root must be a mapping.")
+        k8s_docs.append((kind, parsed))
+
+    source_stem = "" if source_name == "inline" else Path(source_name).stem
+    graph = TopologyGraph(name=source_stem or "kubernetes", source=source_name)
+    workloads: list[dict[str, Any]] = []
+    service_docs: list[dict[str, Any]] = []
+
+    for kind, doc in k8s_docs:
+        if kind == "Service":
+            service_docs.append(doc)
+            continue
+
+        name = _k8s_name(doc, kind)
+        namespace = _k8s_namespace(doc)
+        spec = _k8s_spec(doc)
+        template_meta, pod_spec = _k8s_pod_template(spec)
+        pod_labels_raw = template_meta.get("labels") or {}
+        pod_labels = (
+            {str(key): str(value) for key, value in pod_labels_raw.items() if value is not None}
+            if isinstance(pod_labels_raw, dict)
+            else {}
+        )
+        replicas = _k8s_replica_count(spec)
+        node_id = _k8s_unique_node_id(graph, name, kind)
+        member_ids = [node_id]
+        quorum_members: list[str] = []
+        nominal_ha = False
+
+        if replicas > 1:
+            quorum_members = []
+            for idx in range(1, replicas + 1):
+                member_id = _k8s_unique_node_id(graph, f"{name}-r{idx}", kind)
+                quorum_members.append(member_id)
+                graph.nodes[member_id] = ServiceNode(
+                    id=member_id,
+                    kind="replica",
+                    replicas=1,
+                    quorum_k=1,
+                    depends_on=[],
+                    substrates=[],
+                    metadata={
+                        "k8s_kind": kind,
+                        "namespace": namespace,
+                        "workload": name,
+                        "replica_index": idx,
+                    },
+                )
+            member_ids = quorum_members
+            nominal_ha = True
+            workload_node = ServiceNode(
+                id=node_id,
+                kind="quorum",
+                replicas=replicas,
+                quorum_k=_k8s_quorum_k(replicas),
+                quorum_members=quorum_members,
+                depends_on=[],
+                substrates=[],
+                nominal_ha=True,
+                critical=False,
+                metadata={"k8s_kind": kind, "namespace": namespace, "name": name, "pod_labels": pod_labels},
+            )
+        else:
+            workload_node = ServiceNode(
+                id=node_id,
+                kind="service",
+                replicas=1,
+                quorum_k=1,
+                depends_on=[],
+                substrates=[],
+                nominal_ha=False,
+                critical=False,
+                metadata={"k8s_kind": kind, "namespace": namespace, "name": name, "pod_labels": pod_labels},
+            )
+
+        graph.nodes[node_id] = workload_node
+
+        for sub_id, sub_kind, description in _k8s_pod_substrates(pod_spec):
+            attach_ids = [node_id] if nominal_ha else []
+            _k8s_register_substrate(
+                graph,
+                sub_id,
+                sub_kind,
+                description,
+                list(member_ids),
+                attach_ids=attach_ids,
+            )
+
+        if kind == "StatefulSet":
+            for claim_template in _k8s_volume_claim_templates(spec):
+                claim_meta = claim_template.get("metadata") or {}
+                if not isinstance(claim_meta, dict):
+                    continue
+                claim_name = str(claim_meta.get("name") or "").strip()
+                if not claim_name:
+                    continue
+                for ordinal, member_id in enumerate(member_ids):
+                    generated_claim = f"{claim_name}-{name}-{ordinal}"
+                    _k8s_register_substrate(
+                        graph,
+                        f"pvc:{generated_claim}",
+                        "pvc",
+                        "Per-replica Kubernetes PersistentVolumeClaim from volumeClaimTemplates",
+                        [member_id],
+                    )
+
+        workloads.append(
+            {
+                "id": node_id,
+                "name": name,
+                "kind": kind,
+                "namespace": namespace,
+                "labels": pod_labels,
+                "node_selector": pod_spec.get("nodeSelector") or {},
+                "workload_labels": _k8s_labels(doc),
+            }
+        )
+
+    service_ids: list[str] = []
+    for doc in service_docs:
+        name = _k8s_name(doc, "Service")
+        namespace = _k8s_namespace(doc)
+        spec = _k8s_spec(doc)
+        selector = spec.get("selector") or {}
+        matching_workloads = [
+            str(workload["id"])
+            for workload in workloads
+            if _k8s_labels_match(selector, workload["labels"]) and workload["namespace"] == namespace
+        ]
+        node_id = _k8s_unique_node_id(graph, name, "Service")
+        graph.nodes[node_id] = ServiceNode(
+            id=node_id,
+            kind="service",
+            replicas=1,
+            quorum_k=1,
+            quorum_members=[],
+            depends_on=matching_workloads,
+            substrates=[],
+            nominal_ha=False,
+            critical=True,
+            metadata={"k8s_kind": "Service", "namespace": namespace, "name": name, "selector": selector},
+        )
+        service_ids.append(node_id)
+
+    if service_ids:
+        graph.top_events = service_ids
+    elif workloads:
+        graph.top_events = [str(workload["id"]) for workload in workloads]
+    else:
+        graph.top_events = []
+
+    return graph
+
+
 def parse_topology_text(text: str, source_name: str = "inline") -> TopologyGraph:
     """Parse JSON or YAML topology text into a TopologyGraph without eval."""
     stripped = text.strip()
     if not stripped:
         raise ValueError("Topology input is empty.")
+    if _is_kubernetes_manifest(stripped):
+        return parse_kubernetes_manifests(stripped, source_name=source_name)
     if stripped.startswith("{"):
         data = json.loads(stripped)
     else:
